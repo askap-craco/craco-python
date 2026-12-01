@@ -13,10 +13,14 @@ from astroquery.utils.tap.core import Tap, TapPlus
 from astroquery.vizier import Vizier
 
 import os
+import pandas as pd
 
 import logging
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
+
+RACS_CORRECTED_CATALOGUE_PATH = "/CRACO/SOFTWARE/craco/craftop/catalogue/racs-low1/AS110_Derived_Catalogue_racs_dr1_sources_fullfield_corrected_v2021_08_v02.3.csv"
+VIZIER_SERVER = "vizier.cfa.harvard.edu"
 
 def compare_survey(
         target_coord, reference_coord, 
@@ -187,14 +191,20 @@ def get_racs_catalogue(ra, dec, radius=1., maxtrial=3):
     return vstack(racs_raw)
 
 def _get_vizier_wise(centercoord, radius):
-    v = Vizier(columns=['AllWISE', 'RAJ2000', 'DEJ2000', 'eeMaj', 'eeMin', 'eePA'], row_limit=-1)
+    v = Vizier(
+        columns=['AllWISE', 'RAJ2000', 'DEJ2000', 'eeMaj', 'eeMin', 'eePA'], row_limit=-1,
+        vizier_server=VIZIER_SERVER
+    )
     wise = v.query_region(centercoord, radius=radius*units.degree, catalog='II/328')[0]
     coord = SkyCoord(wise['RAJ2000'], wise['DEJ2000'], unit=units.degree)
     ra_err, dec_err = convert_maj_to_radec(wise['eeMaj'], wise['eeMin'], wise['eePA'])
     return coord, ra_err, dec_err
 
 def _get_vizier_2mass(centercoord, radius):
-    v = Vizier(columns=['_2MASS', 'RAJ2000', 'DEJ2000', 'errMaj', 'errMin', 'errPA'], row_limit=-1)
+    v = Vizier(
+        columns=['_2MASS', 'RAJ2000', 'DEJ2000', 'errMaj', 'errMin', 'errPA'], row_limit=-1,
+        vizier_server=VIZIER_SERVER
+    )
     twomass = v.query_region(centercoord, radius=radius*units.degree, catalog='2MASS')[0]
     coord = SkyCoord(twomass['RAJ2000'], twomass['DEJ2000'], unit=units.degree)
     ra_err, dec_err = convert_maj_to_radec(twomass['errMaj'], twomass['errMin'], twomass['errPA'])
@@ -202,7 +212,10 @@ def _get_vizier_2mass(centercoord, radius):
     
 
 def _get_vizier_vlass(centercoord, radius):
-    v = Vizier(columns=['CompName', 'RAJ2000', 'DEJ2000', 'e_RAJ2000', 'e_DEJ2000'], row_limit=-1)
+    v = Vizier(
+        columns=['CompName', 'RAJ2000', 'DEJ2000', 'e_RAJ2000', 'e_DEJ2000'], row_limit=-1,
+        vizier_server=VIZIER_SERVER
+    )
     vlass = v.query_region(centercoord, radius=radius*units.degree, catalog='VLASS')[0]
     coord = SkyCoord(vlass['RAJ2000'], vlass['DEJ2000'], unit=units.degree)
     ra_err = vlass["e_RAJ2000"]; dec_err = vlass["e_DEJ2000"]
@@ -239,6 +252,22 @@ def clean_racs_catlogue(racs_raw):
     # racs_coord = SkyCoord(racs['ra'], racs['dec'], unit=u.degree)
     # racs_ra_err = racs['e_ra']
     # racs_dec_err = racs['e_dec']
+
+    return racs
+
+def clean_racs_corrected_catalogue(racs_raw):
+    """
+    This is used to clean the racs catalogue that has been corrected for the astrometric offset. 
+    The cleaning criteria are:
+    1. The source is not a duplicate (i.e., the separation to the nearest neighbor is greater than 30 arcsec)
+    2. The source is compact (i.e., the ratio of total flux to peak flux is less than 1.5)
+    3. The source has a high signal-to-noise ratio (i.e., the peak flux divided by the error in peak flux is greater than 10)
+    """
+    racs_coord = SkyCoord(racs_raw['ra'], racs_raw['dec'], unit=units.degree)
+    _, sep, _ = racs_coord.match_to_catalog_sky(racs_coord, nthneighbor=2)
+    compactness = racs_raw['total_flux_source'] / racs_raw['peak_flux']
+    snr = racs_raw['peak_flux'] / racs_raw['e_peak_flux']
+    racs = racs_raw[(sep > 30*units.arcsec) & (compactness < 1.5) & (snr > 10)].reset_index(drop=True)
 
     return racs
 
@@ -299,6 +328,40 @@ def plot_fits_data(data, wcs, norm=None):
     
     return fig, ax
 
+################## FUNCTIONS FOR LOADING CSV CATALOGUE ##############################
+def box_mask(ra, dec, ra0, dec0, radius):
+    """Boolean mask of a box that fully contains the circle (all in degrees)."""
+    # Dec cut
+    m = (dec >= dec0 - radius) & (dec <= dec0 + radius)
+
+    # RA half-width: exact max RA extent of a small circle,
+    # dra = asin( sin(r) / cos(dec0) ). Valid if the circle doesn't touch a pole.
+    if abs(dec0) + radius >= 90:
+        return m                      # circle covers a pole -> no RA cut
+    dra = np.degrees(np.arcsin(np.sin(np.radians(radius)) / np.cos(np.radians(dec0))))
+
+    # Wrap-safe RA difference in [0, 180]
+    dra_abs = np.abs((ra - ra0 + 180.0) % 360.0 - 180.0)
+    return m & (dra_abs <= dra)
+
+
+def exact_sep_deg(ra, dec, ra0, dec0):
+    """Haversine separation in degrees (cheap, run on the reduced subset only)."""
+    ra, dec, ra0, dec0 = map(np.radians, (ra, dec, ra0, dec0))
+    a = np.sin((dec - dec0) / 2) ** 2 + np.cos(dec) * np.cos(dec0) * np.sin((ra - ra0) / 2) ** 2
+    return np.degrees(2 * np.arcsin(np.sqrt(a)))
+
+
+def cone_select(df, ra0, dec0, radius, exact=True):
+    ra = df["ra"].to_numpy()
+    dec = df["dec"].to_numpy()
+    sub = df[box_mask(ra, dec, ra0, dec0, radius)]
+    if exact and len(sub):
+        sep = exact_sep_deg(sub["ra"].to_numpy(), sub["dec"].to_numpy(), ra0, dec0)
+        sub = sub[sep <= radius]
+    return sub
+#######################################################################################
+
 class CorrSrcPos:
     def __init__(
         self, fieldfitspath, burstfitspath,
@@ -353,7 +416,26 @@ class CorrSrcPos:
         racs_raw = racscat.to_pandas()
         self.racscat = clean_racs_catlogue(racs_raw)
         log.info(f"got {len(self.racscat)} sources after cleaning...")
-        
+
+        self.racs_coord = SkyCoord(self.racscat["ra"], self.racscat["dec"], unit=units.degree)
+        self.racs_ra_err = self.racscat["e_ra"].to_numpy()
+        self.racs_dec_err = self.racscat["e_dec"].to_numpy()
+
+    def _get_racs_corrected(self, radius=1.0, engine=None):
+        log.info(f"load racs corrected catalogue from: {RACS_CORRECTED_CATALOGUE_PATH}")
+        racs_raw = pd.read_csv(RACS_CORRECTED_CATALOGUE_PATH, engine=engine)
+        racscat = cone_select(racs_raw, ra0 = self.centcoord[0], dec0 = self.centcoord[1], radius=radius)
+        log.info(f"got {len(racscat)} sources from racs corrected catalogue")
+
+        if racscat is None or len(racscat) == 0:
+            log.warning("cannot get racs corrected catalogue... will not do any correction...")
+            self.racscat = None; self.racs_ra_err = None; self.racs_dec_err = None
+            return
+
+        ### if you need to do any correction to the catalogue itself, do it here...
+        self.racscat = clean_racs_corrected_catalogue(racscat)
+        log.info(f"got {len(self.racscat)} sources after cleaning...")
+
         self.racs_coord = SkyCoord(self.racscat["ra"], self.racscat["dec"], unit=units.degree)
         self.racs_ra_err = self.racscat["e_ra"].to_numpy()
         self.racs_dec_err = self.racscat["e_dec"].to_numpy()
@@ -426,7 +508,7 @@ class CorrSrcPos:
             self.craco_racs_ra_offset = default_offset.copy()
             self.craco_racs_dec_offset = default_offset.copy()
             self.racs_ref_ra_offset = default_offset.copy()
-            self.craco_racs_dec_offset = default_offset.copy()
+            self.racs_ref_dec_offset = default_offset.copy()
             return
         
         ### compare between field and racs...
@@ -451,19 +533,37 @@ class CorrSrcPos:
         self.racs_ref_ra_offset, self.racs_ref_dec_offset = get_bootstrap_offset(
             dra, ddec, raerr, decerr, num=nbootstrap,
         )
+
+    def _compare_all_surveys_from_racs_corrected(self, nbootstrap=1000):
+        default_offset = np.zeros(nbootstrap)
+        if self.racs_coord is None:
+            self.craco_racs_ra_offset = default_offset.copy()
+            self.craco_racs_dec_offset = default_offset.copy()
+            return
         
-    def _plot_offsets(self,):
+        ### compare between field and racs...
+        dra, ddec, raerr, decerr = self._compare_two_surveys(
+            self.field_coord, self.racs_coord, self.field_ra_err, self.field_dec_err,
+            self.racs_ra_err, self.racs_dec_err, title="field_racs", radius=10*units.arcsec,
+        )
+        self.craco_racs_ra_offset, self.craco_racs_dec_offset = get_bootstrap_offset(
+            dra, ddec, raerr, decerr, num=nbootstrap,
+        )
+        
+        
+    def _plot_offsets(self, racscorrected=False):
         fig = plot_bootstrap_result(
             self.craco_racs_ra_offset, self.craco_racs_dec_offset, title="field_racs"
         )
         fig.savefig(f"{self.workdir}/bootstrap.field_racs.png", bbox_inches="tight")
         plt.close()
-        
-        fig = plot_bootstrap_result(
-            self.racs_ref_ra_offset, self.racs_ref_dec_offset, title="racs_ref"
-        )
-        fig.savefig(f"{self.workdir}/bootstrap.racs_ref.png", bbox_inches="tight")
-        plt.close()
+
+        if not racscorrected:
+            fig = plot_bootstrap_result(
+                self.racs_ref_ra_offset, self.racs_ref_dec_offset, title="racs_ref"
+            )
+            fig.savefig(f"{self.workdir}/bootstrap.racs_ref.png", bbox_inches="tight")
+            plt.close()
         
     
     def correct_src_coord(self, snrcut=8.0, dump=True):
@@ -507,7 +607,44 @@ class CorrSrcPos:
             with open(f"{self.workdir}/coord_correct.txt", "w") as fp:
                 fp.write("\n-----------\n".join(notes))
         return notes
+
+    def correct_src_coord_from_racs_correct(self, snrcut=8.0, dump=True):
+        # get catalogues...
+        self._get_racs_corrected()
+        # get offsets
+        self._compare_all_surveys_from_racs_corrected(nbootstrap=1000)
+        self._plot_offsets(racscorrected=True)
+        ### get source nearby the target...
+        self._select_sources(snrcut=snrcut)
+        ### start to apply the offset...
+        self.ra_offset = np.mean(self.craco_racs_ra_offset)
+        self.dec_offset = np.mean(self.craco_racs_dec_offset)
+        self.ra_match_uncertainty = np.std(self.craco_racs_ra_offset) ** 2
+        self.dec_match_uncertainty = np.std(self.craco_racs_dec_offset) ** 2
+        ### overall note
+        note = f"{self.summary}\n\n"
+        note += f"Offsets between CRACO field image and corrected RACS:\n"
+        note += f"\tOffset {np.mean(self.craco_racs_ra_offset):.3f} arcsec, {np.mean(self.craco_racs_dec_offset):.3f} arcsec\n"
+        note += f"\tUncertainty {np.std(self.craco_racs_ra_offset):.3f} arcsec, {np.std(self.craco_racs_dec_offset):.3f} arcsec\n"
+        notes = [note]
         
+        ### loop through the source
+        for i, row in self.nearbycat.iterrows():
+            title = f"Source {i+1} with a SNR of {row['Peak_SNR']}"
+            ra = row["RA"]; dec = row["DEC"]
+            ra_err = row["E_RA"] * 3600.; dec_err = row["E_DEC"] * 3600.
+            ### source flux
+            peak_flux = row["Peak_flux"] * 1e3; peak_flux_err = row["E_Peak_flux"] *1e3
+            notes.append(self.single_src_corr(
+                ra, dec, ra_err, dec_err, title,
+                extra = f"Peak flux {peak_flux:.2f}±{peak_flux_err:.2f} mJy"
+            ))
+
+        ###
+        if dump:
+            with open(f"{self.workdir}/coord_correct.txt", "w") as fp:
+                fp.write("\n-----------\n".join(notes))
+        return notes
         
     def single_src_corr(self, ra, dec, ra_err, dec_err, title="Source", extra=""): # errors are all in arcsec...
         coord = SkyCoord(ra, dec, unit=units.degree)

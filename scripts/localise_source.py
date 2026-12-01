@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--summary", type=str, help="source summary that will appear in the end", default="")
     parser.add_argument("--workdir", type=str, help="working directory", default="./")
     parser.add_argument("--snrcut", type=float, help="SNR cut for source detection", default=8.0)
+    parser.add_argument("--uselocalracs", action="store_true", help="use local RACS catalogue")
 
     args = parser.parse_args()
 
@@ -34,7 +35,10 @@ def main():
 
     )
 
-    srcposcorr.correct_src_coord(snrcut=args.snrcut)
+    if args.uselocalracs:
+        srcposcorr.correct_src_coord_from_racs_correct(snrcut=args.snrcut)
+    else:
+        srcposcorr.correct_src_coord(snrcut=args.snrcut)
     srcposcorr.plot_burst_field()
 
 if __name__ == "__main__":
